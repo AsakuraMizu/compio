@@ -5,6 +5,7 @@ use compio_buf::*;
 use rustix::net::{RecvFlags, ReturnFlags};
 use socket2::SockAddr;
 
+pub use super::recv_msg::RecvMsgMultiResult;
 use super::{fallback, iour};
 #[cfg(fusion)]
 use crate::{OpType, PollOpCode};
@@ -226,88 +227,3 @@ impl IntoInner for RecvFromMultiResult {
     }
 }
 
-enum RecvMsgMultiResultInner {
-    User(fallback::RecvMsgMultiResult),
-    Ring(iour::RecvMsgMultiResult),
-}
-
-/// Result of [`RecvMsgMulti`].
-pub struct RecvMsgMultiResult {
-    inner: RecvMsgMultiResultInner,
-}
-
-impl From<fallback::RecvMsgMultiResult> for RecvMsgMultiResult {
-    fn from(result: fallback::RecvMsgMultiResult) -> Self {
-        Self {
-            inner: RecvMsgMultiResultInner::User(result),
-        }
-    }
-}
-
-impl From<iour::RecvMsgMultiResult> for RecvMsgMultiResult {
-    fn from(result: iour::RecvMsgMultiResult) -> Self {
-        Self {
-            inner: RecvMsgMultiResultInner::Ring(result),
-        }
-    }
-}
-
-impl RecvMsgMultiResult {
-    /// Create [`RecvMsgMultiResult`] from a buffer received from
-    /// [`RecvMsgMulti`] on a buffer ring.
-    ///
-    /// # Safety
-    ///
-    /// The buffer must be received from [`RecvMsgMulti`] or have the same
-    /// format as the buffer received from [`RecvMsgMulti`].
-    pub unsafe fn new(buffer: BufferRef, clen: usize) -> Self {
-        Self {
-            inner: RecvMsgMultiResultInner::Ring(unsafe {
-                iour::RecvMsgMultiResult::new(buffer, clen)
-            }),
-        }
-    }
-
-    /// Get the payload data.
-    pub fn data(&self) -> &[u8] {
-        match &self.inner {
-            RecvMsgMultiResultInner::User(result) => result.data(),
-            RecvMsgMultiResultInner::Ring(result) => result.data(),
-        }
-    }
-
-    /// Get the ancillary data.
-    pub fn ancillary(&self) -> &[u8] {
-        match &self.inner {
-            RecvMsgMultiResultInner::User(result) => result.ancillary(),
-            RecvMsgMultiResultInner::Ring(result) => result.ancillary(),
-        }
-    }
-
-    /// Get the source address if applicable.
-    pub fn addr(&self) -> Option<SockAddr> {
-        match &self.inner {
-            RecvMsgMultiResultInner::User(result) => result.addr(),
-            RecvMsgMultiResultInner::Ring(result) => result.addr(),
-        }
-    }
-
-    /// Get flags returned by `recvmsg`.
-    pub fn flags(&self) -> ReturnFlags {
-        match &self.inner {
-            RecvMsgMultiResultInner::User(result) => result.flags(),
-            RecvMsgMultiResultInner::Ring(result) => result.flags(),
-        }
-    }
-}
-
-impl IntoInner for RecvMsgMultiResult {
-    type Inner = BufferRef;
-
-    fn into_inner(self) -> Self::Inner {
-        match self.inner {
-            RecvMsgMultiResultInner::User(result) => result.into_inner(),
-            RecvMsgMultiResultInner::Ring(result) => result.into_inner(),
-        }
-    }
-}

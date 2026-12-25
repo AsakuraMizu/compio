@@ -2,7 +2,7 @@
 
 use compio_buf::IoBufMut;
 
-use super::fallback::*;
+use super::{fallback::*, recv_msg::Region};
 use crate::{
     AsFd, AsSocketState, BufferRef, IourOpCode as OpCode, OpEntry,
     op::RecvMsg,
@@ -54,4 +54,4 @@ delegate!(<S: AsSocketState> RecvManaged<S> => Recv<BufferRef, S>);
 delegate!(<S: AsSocketState> RecvFromManaged<S> => RecvFrom<BufferRef, S>);
 delegate!(<C: IoBufMut, S: AsSocketState> RecvMsgManaged<C, S> => RecvMsg<[BufferRef; 1], C, S>);
 delegate!(<S: AsSocketState> RecvFromMulti<S> => RecvFromManaged<S>, len);
-delegate!(<S: AsSocketState> RecvMsgMulti<S> => RecvMsgManaged<BufferRef, S>, len);
+delegate!(<S: AsSocketState> RecvMsgMulti<S> => RecvMsg<[Region; 1], Region, S>, len);

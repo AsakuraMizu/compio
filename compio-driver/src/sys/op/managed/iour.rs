@@ -1,16 +1,18 @@
 use std::{
     collections::VecDeque,
     io,
-    mem::{ManuallyDrop, size_of},
+    mem::ManuallyDrop,
     os::fd::{AsFd, AsRawFd},
     ptr::{self, drop_in_place},
 };
 
-use compio_buf::{BufResult, IntoInner, IoBuf, IoBufMut, SetLenExt};
+use compio_buf::{BufResult, IntoInner, IoBufMut, SetLenExt};
 use io_uring::{opcode, squeue::Flags, types::Fd};
 use rustix::net::{RecvFlags, ReturnFlags};
 use socket2::{SockAddr, SockAddrStorage, socklen_t};
 
+pub use super::recv_msg::RecvMsgMultiResult;
+use super::recv_msg::NAME_LEN;
 use crate::{
     AsSocketState, BufferPool, BufferRef, Extra, IourOpCode as OpCode, OpEntry,
     buffer_pool::BufferPoolLease, op::TakeBuffer, sys::pal::set_poll_first,
@@ -610,103 +612,6 @@ impl<S> TakeBuffer for RecvMulti<S> {
     }
 }
 
-#[derive(Debug)]
-#[repr(C)]
-#[allow(non_camel_case_types)]
-struct io_uring_recvmsg_out {
-    namelen: u32,
-    controllen: u32,
-    payloadlen: u32,
-    flags: u32,
-}
-
-/// Result of [`RecvMsgMulti`].
-pub struct RecvMsgMultiResult {
-    buffer: BufferRef,
-    clen: usize,
-}
-
-const NLEN: usize = size_of::<SockAddrStorage>();
-
-impl RecvMsgMultiResult {
-    /// Create [`RecvMsgMultiResult`] from a buffer received from
-    /// [`RecvMsgMulti`].
-    ///
-    /// # Safety
-    ///
-    /// The buffer must be received from [`RecvMsgMulti`] or have the same
-    /// format as the buffer received from [`RecvMsgMulti`].
-    pub unsafe fn new(buffer: BufferRef, clen: usize) -> Self {
-        assert!(buffer.len() >= size_of::<io_uring_recvmsg_out>());
-        let header = unsafe {
-            buffer
-                .as_init()
-                .as_ptr()
-                .cast::<io_uring_recvmsg_out>()
-                .read_unaligned()
-        };
-        let total_len =
-            size_of::<io_uring_recvmsg_out>() + NLEN + clen + header.payloadlen as usize;
-        assert!(buffer.len() >= total_len);
-        Self { buffer, clen }
-    }
-
-    fn header(&self) -> io_uring_recvmsg_out {
-        // SAFETY: we provide enough capacity for the header
-        unsafe {
-            self.buffer
-                .as_ptr()
-                .cast::<io_uring_recvmsg_out>()
-                .read_unaligned()
-        }
-    }
-
-    /// Get the payload data.
-    pub fn data(&self) -> &[u8] {
-        let offset = size_of::<io_uring_recvmsg_out>() + NLEN + self.clen;
-        &self.buffer.as_init()[offset..]
-    }
-
-    /// Get the source address if applicable.
-    pub fn addr(&self) -> Option<SockAddr> {
-        let header = self.header();
-        if header.namelen == 0 {
-            None
-        } else {
-            let offset = size_of::<io_uring_recvmsg_out>();
-            let mut addr = SockAddrStorage::zeroed();
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    self.buffer.as_ptr().add(offset),
-                    &raw mut addr as *mut u8,
-                    header.namelen as usize,
-                );
-            }
-            Some(unsafe { SockAddr::new(addr, header.namelen as _) })
-        }
-    }
-
-    /// Get the ancillary data.
-    pub fn ancillary(&self) -> &[u8] {
-        let header = self.header();
-        let offset = size_of::<io_uring_recvmsg_out>() + NLEN;
-        &self.buffer.as_init()[offset..offset + header.controllen as usize]
-    }
-
-    /// Get flags returned by `recvmsg`.
-    pub fn flags(&self) -> ReturnFlags {
-        ReturnFlags::from_bits_retain(self.header().flags as _)
-    }
-}
-
-impl IntoInner for RecvMsgMultiResult {
-    type Inner = BufferRef;
-
-    fn into_inner(self) -> Self::Inner {
-        self.buffer
-    }
-}
-
 /// Receive data, ancillary data and source address multi times into
 /// multiple managed buffers.
 pub struct RecvMsgMulti<S: AsFd> {
@@ -756,7 +661,7 @@ unsafe impl<S: AsFd> OpCode for RecvMsgMulti<S> {
     type Control = RecvFromManagedControl;
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
-        ctrl.msg.msg_namelen = NLEN as _;
+        ctrl.msg.msg_namelen = NAME_LEN as _;
         ctrl.msg.msg_controllen = self.control_len as _;
     }
 

@@ -122,8 +122,15 @@ impl BufferPools {
         let (count, size) = config.validate()?;
         let bgid = self.free_group()?;
         let alloc = config.alloc;
+        // Zeroed once, so the parts of a message buffer the receiver skips,
+        // like padding, are still initialized when the buffer is read whole.
         let bufs = (0..count)
-            .map(|_| Some(alloc.allocate(size)))
+            .map(|_| {
+                let ptr = alloc.allocate(size);
+                // SAFETY: The allocation is `size` bytes long.
+                unsafe { ptr.as_ptr().write_bytes(0, size as usize) };
+                Some(ptr)
+            })
             .collect::<Vec<_>>();
         // SAFETY: `Shared` owns the buffers for as long as the control lives,
         // and only hands them out once taken.

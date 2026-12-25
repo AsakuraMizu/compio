@@ -1,5 +1,6 @@
 use std::net::Ipv6Addr;
 
+use compio_buf::IoBufMutExt;
 use compio_io::{
     AsyncReadManaged, AsyncReadMulti, AsyncWriteExt,
     ancillary::{AncillaryBuf, AsyncReadAncillaryManaged, ReturnFlags},
@@ -261,19 +262,20 @@ async fn test_udp_recv_multi_selected_pool() {
     let addr = connected.local_addr().unwrap();
 
     compio_runtime::spawn(async move {
-        listener.send_to(vec![1; 64], addr).await.unwrap();
+        listener.send_to(vec![1; 8], addr).await.unwrap();
     })
     .detach();
 
-    // The datagram is truncated to the selected pool's buffers.
-    let buffer = connected
+    let mut buffer = connected
         .recv_multi(0)
         .with_buffer_pool(pool.clone())
         .next()
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(&*buffer, &[1; 16]);
+    assert_eq!(&*buffer, &[1; 8]);
+    // A buffer of the selected pool, not of the 8 KiB default one.
+    assert_eq!(buffer.buf_capacity(), 16);
     drop(buffer);
     rt.release_buffer_pool(&pool).unwrap();
 }
