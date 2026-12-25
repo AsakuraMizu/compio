@@ -1,9 +1,14 @@
+//! Managed operations that pick the io-uring operation for a pool in a buffer
+//! ring, and the user-space one otherwise.
+
 use compio_buf::*;
 use rustix::net::{RecvFlags, ReturnFlags};
 use socket2::SockAddr;
 
 use super::{fallback, iour};
-use crate::{BufferPool, BufferRef, IourOpCode, OpEntry, OpType, PollOpCode, sys::pal::*};
+#[cfg(fusion)]
+use crate::{OpType, PollOpCode};
+use crate::{BufferPool, BufferRef, IourOpCode, OpEntry, sys::pal::*};
 
 macro_rules! mop {
     (<$($ty:ident: $trait:ident),* $(,)?> $name:ident( $($arg:ident: $arg_t:ty),* $(,)? ) with $pool:ident) => {
@@ -12,24 +17,8 @@ macro_rules! mop {
     (<$($ty:ident: $trait:ident),* $(,)?> $name:ident( $($arg:ident: $arg_t:ty),* $(,)? ) with $pool:ident; $inner:ty) => {
         ::paste::paste!{
             enum [< $name Inner >] <$($ty: $trait),*> {
-                Poll(fallback::$name<$($ty),*>),
-                IoUring(iour::$name<$($ty),*>),
-            }
-
-            impl<$($ty: $trait),*> [< $name Inner >]<$($ty),*> {
-                fn poll(&mut self) -> &mut fallback::$name<$($ty),*> {
-                    match self {
-                        Self::Poll(op) => op,
-                        Self::IoUring(_) => unreachable!("Current driver is not `io-uring`"),
-                    }
-                }
-
-                fn iour(&mut self) -> &mut iour::$name<$($ty),*> {
-                    match self {
-                        Self::IoUring(op) => op,
-                        Self::Poll(_) => unreachable!("Current driver is not `polling`"),
-                    }
-                }
+                User(fallback::$name<$($ty),*>),
+                Ring(iour::$name<$($ty),*>),
             }
 
             #[doc = concat!("A fused `", stringify!($name), "` operation")]
@@ -42,13 +31,21 @@ macro_rules! mop {
                 pub fn new($($arg: $arg_t),*) -> std::io::Result<Self> {
                     Ok(if $pool.is_io_uring()? {
                         Self {
-                            inner: [< $name Inner >]::IoUring(iour::$name::new($($arg),*)?),
+                            inner: [< $name Inner >]::Ring(iour::$name::new($($arg),*)?),
                         }
                     } else {
                         Self {
-                            inner: [< $name Inner >]::Poll(fallback::$name::new($($arg),*)?),
+                            inner: [< $name Inner >]::User(fallback::$name::new($($arg),*)?),
                         }
                     })
+                }
+
+                #[cfg(fusion)]
+                fn user(&mut self) -> &mut fallback::$name<$($ty),*> {
+                    match &mut self.inner {
+                        [< $name Inner >]::User(op) => op,
+                        [< $name Inner >]::Ring(_) => unreachable!("polling driver has no buffer ring"),
+                    }
                 }
             }
 
@@ -57,68 +54,93 @@ macro_rules! mop {
 
                 fn take_buffer(self) -> Option<$inner> {
                     match self.inner {
-                        [< $name Inner >]::IoUring(op) => op.take_buffer().map(Into::into),
-                        [< $name Inner >]::Poll(op) => op.take_buffer().map(Into::into),
+                        [< $name Inner >]::Ring(op) => op.take_buffer().map(Into::into),
+                        [< $name Inner >]::User(op) => op.take_buffer().map(Into::into),
                     }
                 }
             }
 
+            #[cfg(fusion)]
             unsafe impl<$($ty: $trait),*> PollOpCode for $name<$($ty),*> {
                 type Control = <fallback::$name<$($ty),*> as PollOpCode>::Control;
 
                 unsafe fn init(&mut self, ctrl: &mut Self::Control) {
-                    unsafe { self.inner.poll().init(ctrl) }
+                    unsafe { PollOpCode::init(self.user(), ctrl) }
                 }
 
                 fn pre_submit(&mut self, control: &mut Self::Control) -> std::io::Result<crate::Decision> {
-                    self.inner.poll().pre_submit(control)
+                    PollOpCode::pre_submit(self.user(), control)
                 }
 
                 fn op_type(&mut self, control: &mut Self::Control) -> Option<OpType> {
-                    self.inner.poll().op_type(control)
+                    PollOpCode::op_type(self.user(), control)
                 }
 
                 fn operate(
                     &mut self, control: &mut Self::Control,
                 ) -> std::task::Poll<std::io::Result<usize>> {
-                    self.inner.poll().operate(control)
+                    PollOpCode::operate(self.user(), control)
                 }
 
                 unsafe fn set_result(&mut self, control: &mut Self::Control, result: &std::io::Result<usize>, extra: &crate::Extra) {
                     // SAFETY: The inner polling operation produced this completion.
-                    unsafe { self.inner.poll().set_result(control, result, extra) }
+                    unsafe { PollOpCode::set_result(self.user(), control, result, extra) }
                 }
             }
 
             unsafe impl<$($ty: $trait),*> IourOpCode for $name<$($ty),*> {
-                type Control = <iour::$name<$($ty),*> as IourOpCode>::Control;
+                type Control = (
+                    <iour::$name<$($ty),*> as IourOpCode>::Control,
+                    <fallback::$name<$($ty),*> as IourOpCode>::Control,
+                );
 
                 unsafe fn init(&mut self, ctrl: &mut Self::Control) {
-                    unsafe { self.inner.iour().init(ctrl) }
+                    match &mut self.inner {
+                        [< $name Inner >]::Ring(op) => unsafe { IourOpCode::init(op, &mut ctrl.0) },
+                        [< $name Inner >]::User(op) => unsafe { IourOpCode::init(op, &mut ctrl.1) },
+                    }
                 }
 
-                fn create_entry(&mut self, control: &mut Self::Control) -> OpEntry {
-                    self.inner.iour().create_entry(control)
+                fn create_entry(&mut self, ctrl: &mut Self::Control) -> OpEntry {
+                    match &mut self.inner {
+                        [< $name Inner >]::Ring(op) => IourOpCode::create_entry(op, &mut ctrl.0),
+                        [< $name Inner >]::User(op) => IourOpCode::create_entry(op, &mut ctrl.1),
+                    }
                 }
 
-                fn create_entry_fallback(&mut self, control: &mut Self::Control) -> OpEntry {
-                    self.inner.iour().create_entry_fallback(control)
+                fn create_entry_fallback(&mut self, ctrl: &mut Self::Control) -> OpEntry {
+                    match &mut self.inner {
+                        [< $name Inner >]::Ring(op) => IourOpCode::create_entry_fallback(op, &mut ctrl.0),
+                        [< $name Inner >]::User(op) => IourOpCode::create_entry_fallback(op, &mut ctrl.1),
+                    }
                 }
 
-                fn call_blocking(&mut self, control: &mut Self::Control) -> std::io::Result<usize> {
-                    self.inner.iour().call_blocking(control)
+                fn call_blocking(&mut self, ctrl: &mut Self::Control) -> std::io::Result<usize> {
+                    match &mut self.inner {
+                        [< $name Inner >]::Ring(op) => IourOpCode::call_blocking(op, &mut ctrl.0),
+                        [< $name Inner >]::User(op) => IourOpCode::call_blocking(op, &mut ctrl.1),
+                    }
                 }
 
-                unsafe fn set_result(&mut self, control: &mut Self::Control, result: &std::io::Result<usize>, extra: &crate::Extra) {
-                    unsafe { self.inner.iour().set_result(control, result, extra) }
+                unsafe fn set_result(&mut self, ctrl: &mut Self::Control, result: &std::io::Result<usize>, extra: &crate::Extra) {
+                    match &mut self.inner {
+                        [< $name Inner >]::Ring(op) => unsafe { IourOpCode::set_result(op, &mut ctrl.0, result, extra) },
+                        [< $name Inner >]::User(op) => unsafe { IourOpCode::set_result(op, &mut ctrl.1, result, extra) },
+                    }
                 }
 
-                unsafe fn push_multishot(&mut self, control: &mut Self::Control, result: std::io::Result<usize>, extra: crate::Extra) {
-                    unsafe { self.inner.iour().push_multishot(control, result, extra) }
+                unsafe fn push_multishot(&mut self, ctrl: &mut Self::Control, result: std::io::Result<usize>, extra: crate::Extra) {
+                    match &mut self.inner {
+                        [< $name Inner >]::Ring(op) => unsafe { IourOpCode::push_multishot(op, &mut ctrl.0, result, extra) },
+                        [< $name Inner >]::User(op) => unsafe { IourOpCode::push_multishot(op, &mut ctrl.1, result, extra) },
+                    }
                 }
 
-                fn pop_multishot(&mut self, control: &mut Self::Control) -> Option<BufResult<usize, crate::Extra>> {
-                    self.inner.iour().pop_multishot(control)
+                fn pop_multishot(&mut self, ctrl: &mut Self::Control) -> Option<BufResult<usize, crate::Extra>> {
+                    match &mut self.inner {
+                        [< $name Inner >]::Ring(op) => IourOpCode::pop_multishot(op, &mut ctrl.0),
+                        [< $name Inner >]::User(op) => IourOpCode::pop_multishot(op, &mut ctrl.1),
+                    }
                 }
             }
         }
@@ -137,8 +159,8 @@ mop!(<S: AsSocketState> RecvFromMulti(fd: S, pool: &BufferPool, flags: RecvFlags
 mop!(<S: AsSocketState> RecvMsgMulti(fd: S, pool: &BufferPool, control_len: usize, flags: RecvFlags) with pool; RecvMsgMultiResult);
 
 enum RecvFromMultiResultInner {
-    Poll(fallback::RecvFromMultiResult),
-    IoUring(iour::RecvFromMultiResult),
+    User(fallback::RecvFromMultiResult),
+    Ring(iour::RecvFromMultiResult),
 }
 
 /// Result of [`RecvFromMulti`].
@@ -149,7 +171,7 @@ pub struct RecvFromMultiResult {
 impl From<fallback::RecvFromMultiResult> for RecvFromMultiResult {
     fn from(result: fallback::RecvFromMultiResult) -> Self {
         Self {
-            inner: RecvFromMultiResultInner::Poll(result),
+            inner: RecvFromMultiResultInner::User(result),
         }
     }
 }
@@ -157,14 +179,14 @@ impl From<fallback::RecvFromMultiResult> for RecvFromMultiResult {
 impl From<iour::RecvFromMultiResult> for RecvFromMultiResult {
     fn from(result: iour::RecvFromMultiResult) -> Self {
         Self {
-            inner: RecvFromMultiResultInner::IoUring(result),
+            inner: RecvFromMultiResultInner::Ring(result),
         }
     }
 }
 
 impl RecvFromMultiResult {
     /// Create [`RecvFromMultiResult`] from a buffer received from
-    /// [`RecvFromMulti`]. It should be used for io-uring only.
+    /// [`RecvFromMulti`] on a buffer ring.
     ///
     /// # Safety
     ///
@@ -172,25 +194,23 @@ impl RecvFromMultiResult {
     /// format as the buffer received from [`RecvFromMulti`].
     pub unsafe fn new(buffer: BufferRef) -> Self {
         Self {
-            inner: RecvFromMultiResultInner::IoUring(unsafe {
-                iour::RecvFromMultiResult::new(buffer)
-            }),
+            inner: RecvFromMultiResultInner::Ring(unsafe { iour::RecvFromMultiResult::new(buffer) }),
         }
     }
 
     /// Get the payload data.
     pub fn data(&self) -> &[u8] {
         match &self.inner {
-            RecvFromMultiResultInner::Poll(result) => result.data(),
-            RecvFromMultiResultInner::IoUring(result) => result.data(),
+            RecvFromMultiResultInner::User(result) => result.data(),
+            RecvFromMultiResultInner::Ring(result) => result.data(),
         }
     }
 
     /// Get the source address if applicable.
     pub fn addr(&self) -> Option<SockAddr> {
         match &self.inner {
-            RecvFromMultiResultInner::Poll(result) => result.addr(),
-            RecvFromMultiResultInner::IoUring(result) => result.addr(),
+            RecvFromMultiResultInner::User(result) => result.addr(),
+            RecvFromMultiResultInner::Ring(result) => result.addr(),
         }
     }
 }
@@ -200,15 +220,15 @@ impl IntoInner for RecvFromMultiResult {
 
     fn into_inner(self) -> Self::Inner {
         match self.inner {
-            RecvFromMultiResultInner::Poll(result) => result.into_inner(),
-            RecvFromMultiResultInner::IoUring(result) => result.into_inner(),
+            RecvFromMultiResultInner::User(result) => result.into_inner(),
+            RecvFromMultiResultInner::Ring(result) => result.into_inner(),
         }
     }
 }
 
 enum RecvMsgMultiResultInner {
-    Poll(fallback::RecvMsgMultiResult),
-    IoUring(iour::RecvMsgMultiResult),
+    User(fallback::RecvMsgMultiResult),
+    Ring(iour::RecvMsgMultiResult),
 }
 
 /// Result of [`RecvMsgMulti`].
@@ -219,7 +239,7 @@ pub struct RecvMsgMultiResult {
 impl From<fallback::RecvMsgMultiResult> for RecvMsgMultiResult {
     fn from(result: fallback::RecvMsgMultiResult) -> Self {
         Self {
-            inner: RecvMsgMultiResultInner::Poll(result),
+            inner: RecvMsgMultiResultInner::User(result),
         }
     }
 }
@@ -227,14 +247,14 @@ impl From<fallback::RecvMsgMultiResult> for RecvMsgMultiResult {
 impl From<iour::RecvMsgMultiResult> for RecvMsgMultiResult {
     fn from(result: iour::RecvMsgMultiResult) -> Self {
         Self {
-            inner: RecvMsgMultiResultInner::IoUring(result),
+            inner: RecvMsgMultiResultInner::Ring(result),
         }
     }
 }
 
 impl RecvMsgMultiResult {
     /// Create [`RecvMsgMultiResult`] from a buffer received from
-    /// [`RecvMsgMulti`]. It should be used for io-uring only.
+    /// [`RecvMsgMulti`] on a buffer ring.
     ///
     /// # Safety
     ///
@@ -242,7 +262,7 @@ impl RecvMsgMultiResult {
     /// format as the buffer received from [`RecvMsgMulti`].
     pub unsafe fn new(buffer: BufferRef, clen: usize) -> Self {
         Self {
-            inner: RecvMsgMultiResultInner::IoUring(unsafe {
+            inner: RecvMsgMultiResultInner::Ring(unsafe {
                 iour::RecvMsgMultiResult::new(buffer, clen)
             }),
         }
@@ -251,32 +271,32 @@ impl RecvMsgMultiResult {
     /// Get the payload data.
     pub fn data(&self) -> &[u8] {
         match &self.inner {
-            RecvMsgMultiResultInner::Poll(result) => result.data(),
-            RecvMsgMultiResultInner::IoUring(result) => result.data(),
+            RecvMsgMultiResultInner::User(result) => result.data(),
+            RecvMsgMultiResultInner::Ring(result) => result.data(),
         }
     }
 
     /// Get the ancillary data.
     pub fn ancillary(&self) -> &[u8] {
         match &self.inner {
-            RecvMsgMultiResultInner::Poll(result) => result.ancillary(),
-            RecvMsgMultiResultInner::IoUring(result) => result.ancillary(),
+            RecvMsgMultiResultInner::User(result) => result.ancillary(),
+            RecvMsgMultiResultInner::Ring(result) => result.ancillary(),
         }
     }
 
     /// Get the source address if applicable.
     pub fn addr(&self) -> Option<SockAddr> {
         match &self.inner {
-            RecvMsgMultiResultInner::Poll(result) => result.addr(),
-            RecvMsgMultiResultInner::IoUring(result) => result.addr(),
+            RecvMsgMultiResultInner::User(result) => result.addr(),
+            RecvMsgMultiResultInner::Ring(result) => result.addr(),
         }
     }
 
     /// Get flags returned by `recvmsg`.
     pub fn flags(&self) -> ReturnFlags {
         match &self.inner {
-            RecvMsgMultiResultInner::Poll(result) => result.flags(),
-            RecvMsgMultiResultInner::IoUring(result) => result.flags(),
+            RecvMsgMultiResultInner::User(result) => result.flags(),
+            RecvMsgMultiResultInner::Ring(result) => result.flags(),
         }
     }
 }
@@ -286,8 +306,8 @@ impl IntoInner for RecvMsgMultiResult {
 
     fn into_inner(self) -> Self::Inner {
         match self.inner {
-            RecvMsgMultiResultInner::Poll(result) => result.into_inner(),
-            RecvMsgMultiResultInner::IoUring(result) => result.into_inner(),
+            RecvMsgMultiResultInner::User(result) => result.into_inner(),
+            RecvMsgMultiResultInner::Ring(result) => result.into_inner(),
         }
     }
 }

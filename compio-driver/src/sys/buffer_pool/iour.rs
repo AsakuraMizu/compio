@@ -18,14 +18,14 @@ pub(in crate::sys) struct BufControl {
     len: NonZeroU16,
     /// Total size of the mmap
     size: usize,
+    /// Buffer group id the ring is registered with
+    bgid: u16,
 }
 
 assert_not_impl!(BufControl, Send);
 assert_not_impl!(BufControl, Sync);
 
 impl BufControl {
-    const BUF_GROUP: u16 = 1;
-
     /// # Safety
     ///
     /// Caller must ensure the buffers will:
@@ -37,6 +37,7 @@ impl BufControl {
         driver: &mut crate::Driver,
         bufs: &[Slot],
         bufs_len: u32,
+        bgid: u16,
     ) -> io::Result<Self> {
         debug_assert!(bufs.len().is_power_of_two());
 
@@ -50,21 +51,21 @@ impl BufControl {
         let ptr = NonNull::new(unsafe { mmap_anonymous(null_mut(), size, prot, mflags) }?)
             .expect("mmap failed")
             .cast::<BufRingEntry>();
+        let mut this = Self {
+            ptr,
+            len,
+            size,
+            bgid,
+        };
 
-        if let Err(e) = unsafe {
+        unsafe {
             driver.inner().submitter().register_buf_ring_with_flags(
                 ptr.addr().get() as u64,
                 len.get(),
-                Self::BUF_GROUP,
+                bgid,
                 0,
             )
-        } {
-            // SAFETY: The map was not registered.
-            let _ = unsafe { munmap(ptr.cast().as_ptr(), size) };
-            return Err(e);
-        }
-
-        let mut this = Self { ptr, len, size };
+        }?;
 
         for (id, buf) in bufs.iter().enumerate() {
             let ptr = buf.expect("Cannot initialize with null bufs");
@@ -80,13 +81,13 @@ impl BufControl {
     pub fn pop(&mut self) -> io::Result<u16> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "pop is not supported on io_uring",
+            "pop is not supported on a buffer ring",
         ))
     }
 
     /// Get the buffer group id
     pub const fn buffer_group(&self) -> u16 {
-        Self::BUF_GROUP
+        self.bgid
     }
 
     /// Reset the buffer and make it available to the kernel
@@ -102,24 +103,16 @@ impl BufControl {
         unsafe { self.commit(1) };
     }
 
-    /// # Safety
-    ///
-    /// `Self` cannot be used after `release` is being called.
-    pub unsafe fn release(&mut self, driver: &mut crate::Driver) -> io::Result<()> {
+    /// Stop the kernel from selecting buffers of this ring. Buffers it has
+    /// already selected may still be written until their operations end.
+    pub fn unregister(&mut self, driver: &mut crate::Driver) -> io::Result<()> {
         let driver = driver.as_iour_mut().expect("Should be iour driver");
-
-        driver
-            .inner()
-            .submitter()
-            .unregister_buf_ring(Self::BUF_GROUP)?;
-        unsafe { munmap(self.ptr.cast().as_ptr(), self.size) }?;
-
-        Ok(())
+        driver.inner().submitter().unregister_buf_ring(self.bgid)
     }
 
     fn tail(&self) -> &AtomicU16 {
         // SAFETY: `ptr` is the page-aligned base of the ring, mapped until
-        // `release`, so the tail field is valid and 2-byte aligned. It is only
+        // drop, so the tail field is valid and 2-byte aligned. It is only
         // accessed through this atomic: entry setters never touch `resv`.
         unsafe { AtomicU16::from_ptr(BufRingEntry::tail(self.ptr.as_ptr()).cast_mut()) }
     }
@@ -157,5 +150,13 @@ impl BufControl {
     /// and not in use.
     unsafe fn commit(&self, count: u16) {
         self.tail().fetch_add(count, Ordering::Release);
+    }
+}
+
+impl Drop for BufControl {
+    fn drop(&mut self) {
+        // SAFETY: The ring is unregistered, or its io_uring instance is closed
+        // and the kernel keeps its own pin of the pages.
+        _ = unsafe { munmap(self.ptr.cast().as_ptr(), self.size) };
     }
 }

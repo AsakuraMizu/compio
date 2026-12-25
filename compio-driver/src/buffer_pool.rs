@@ -1,5 +1,5 @@
 use std::{
-    cell::UnsafeCell,
+    cell::{Cell, RefCell, UnsafeCell},
     fmt::Debug,
     io,
     mem::{self, MaybeUninit},
@@ -11,38 +11,209 @@ use std::{
 use compio_buf::{IoBuf, IoBufMut, SetLen};
 
 use crate::{
+    BoxAllocator, BufferAllocator, Cancel,
     buffer_alloc::{BufPtr, BufferAlloc},
     sys::BufControl,
 };
 
-pub(super) enum BufferPoolState {
-    Uninit {
-        allocator: BufferAlloc,
-        num_of_bufs: u16,
-        buffer_len: usize,
-    },
-    Init(BufferPoolRoot),
+/// Configures a [`BufferPool`]. See [`crate::Proactor::create_buffer_pool`].
+#[derive(Debug, Clone, Copy)]
+pub struct BufferPoolBuilder {
+    alloc: BufferAlloc,
+    count: u16,
+    size: usize,
 }
 
-impl BufferPoolState {
-    pub(super) fn get(&mut self, driver: &mut crate::Driver) -> io::Result<BufferPool> {
-        loop {
-            match self {
-                Self::Uninit {
-                    allocator,
-                    num_of_bufs,
-                    buffer_len,
-                } => {
-                    *self = Self::Init(BufferPoolRoot::new(
-                        driver,
-                        *allocator,
-                        *num_of_bufs,
-                        *buffer_len,
-                    )?);
-                }
-                Self::Init(root) => return Ok(root.get_pool()),
-            }
+impl Default for BufferPoolBuilder {
+    fn default() -> Self {
+        Self {
+            alloc: BufferAlloc::new::<BoxAllocator>(),
+            count: 8,
+            size: 8192,
         }
+    }
+}
+
+impl BufferPoolBuilder {
+    /// Create the builder with default config.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of buffers, rounded up to a power of two. Defaults to 8.
+    pub fn count(&mut self, count: u16) -> &mut Self {
+        self.count = count;
+        self
+    }
+
+    /// Capacity of each buffer in bytes. Defaults to 8192.
+    pub fn buffer_len(&mut self, len: usize) -> &mut Self {
+        self.size = len;
+        self
+    }
+
+    /// Use `A` instead of [`BoxAllocator`] for this pool.
+    pub fn allocator<A: BufferAllocator>(&mut self) -> &mut Self {
+        self.alloc = BufferAlloc::new::<A>();
+        self
+    }
+
+    fn validate(&self) -> io::Result<(u16, u32)> {
+        let size = u32::try_from(self.size).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Buffer size too large. Should be able to fit into u32.",
+            )
+        })?;
+        let count = match self.count {
+            0 => None,
+            count => count.checked_next_power_of_two(),
+        }
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Buffer pool size must be nonzero, and its next power of two must fit into u16.",
+            )
+        })?;
+        Ok((count, size))
+    }
+}
+
+/// The buffer pools of a proactor, indexed by buffer group id.
+pub(crate) struct BufferPools {
+    /// Identity of the owning proactor
+    owner: Rc<()>,
+    default_config: BufferPoolBuilder,
+    default: Option<BufferPool>,
+    entries: Vec<Entry>,
+}
+
+enum Entry {
+    Active(Rc<Shared>),
+    /// Released; its group id is free once no operation leases it.
+    Retired(Weak<Shared>),
+}
+
+impl BufferPools {
+    pub(crate) fn new(default_config: BufferPoolBuilder) -> Self {
+        Self {
+            owner: Rc::new(()),
+            default_config,
+            default: None,
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn default_pool(&mut self, driver: &mut crate::Driver) -> io::Result<BufferPool> {
+        if let Some(pool) = &self.default {
+            return Ok(pool.clone());
+        }
+        let config = self.default_config;
+        let pool = self.create(driver, &config)?;
+        self.default = Some(pool.clone());
+        Ok(pool)
+    }
+
+    pub(crate) fn create(
+        &mut self,
+        driver: &mut crate::Driver,
+        config: &BufferPoolBuilder,
+    ) -> io::Result<BufferPool> {
+        let (count, size) = config.validate()?;
+        let bgid = self.free_group()?;
+        let alloc = config.alloc;
+        let bufs = (0..count)
+            .map(|_| Some(alloc.allocate(size)))
+            .collect::<Vec<_>>();
+        // SAFETY: `Shared` owns the buffers for as long as the control lives,
+        // and only hands them out once taken.
+        let ctrl = unsafe { BufControl::new(driver, &bufs, size, bgid) };
+        let shared = Rc::new(Shared {
+            inner: UnsafeCell::new(Inner {
+                alloc,
+                ctrl,
+                size,
+                bufs,
+            }),
+            owner: Rc::downgrade(&self.owner),
+            bgid,
+            closed: Cell::new(false),
+            ops: RefCell::default(),
+        });
+        let pool = BufferPool {
+            shared: Rc::downgrade(&shared),
+        };
+        let entry = Entry::Active(shared);
+        match self.entries.get_mut(bgid as usize) {
+            Some(slot) => *slot = entry,
+            None => self.entries.push(entry),
+        }
+        Ok(pool)
+    }
+
+    /// Find a group id that no pool or in-flight operation uses. A retired id
+    /// is reused only after its leases end, or a stale operation would select
+    /// from the new pool's ring and take the buffer from the old pool.
+    fn free_group(&self) -> io::Result<u16> {
+        let free = self
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, Entry::Retired(weak) if weak.strong_count() == 0))
+            .unwrap_or(self.entries.len());
+        u16::try_from(free).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "Too many buffer pools are alive.",
+            )
+        })
+    }
+
+    /// Release a pool, returning the operations to cancel.
+    pub(crate) fn release(
+        &mut self,
+        driver: &mut crate::Driver,
+        pool: &BufferPool,
+    ) -> io::Result<Vec<Cancel>> {
+        let Some(shared) = pool.shared.upgrade() else {
+            return Ok(Vec::new());
+        };
+        if !self.owns(pool) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The buffer pool belongs to another proactor.",
+            ));
+        }
+        if self.is_default(pool) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The default buffer pool cannot be released.",
+            ));
+        }
+        let slot = &mut self.entries[shared.bgid as usize];
+        let Entry::Active(owned) = mem::replace(slot, Entry::Retired(Rc::downgrade(&shared)))
+        else {
+            return Ok(Vec::new());
+        };
+        // SAFETY: Nothing else accesses the inner state during the call.
+        if let Err(e) = unsafe { owned.with(|inner| inner.ctrl.unregister(driver)) } {
+            // The kernel may still select its buffers, so keep it alive.
+            *slot = Entry::Active(owned);
+            return Err(e);
+        }
+        owned.closed.set(true);
+        Ok(mem::take(&mut *owned.ops.borrow_mut()))
+    }
+
+    pub(crate) fn owns(&self, pool: &BufferPool) -> bool {
+        pool.shared
+            .upgrade()
+            .is_some_and(|shared| Weak::ptr_eq(&shared.owner, &Rc::downgrade(&self.owner)))
+    }
+
+    pub(crate) fn is_default(&self, pool: &BufferPool) -> bool {
+        self.default
+            .as_ref()
+            .is_some_and(|default| default.ptr_eq(pool))
     }
 }
 
@@ -54,14 +225,18 @@ const _: () = assert!(size_of::<Slot>() == size_of::<usize>());
 /// A buffer pool.
 ///
 /// This type by itself does nothing, and should only be used by `*Managed` ops.
+/// It does not keep the pool alive: the proactor owns the pool until
+/// [`crate::Proactor::release_buffer_pool`] or its own drop.
 #[derive(Clone)]
 pub struct BufferPool {
     shared: Weak<Shared>,
 }
 
-#[repr(transparent)]
-#[derive(Debug)]
-pub(crate) struct BufferPoolRoot {
+/// A strong reference held by an operation whose buffer the kernel selects, so
+/// that the buffers stay valid until the operation ends.
+#[cfg(io_uring)]
+#[derive(Clone)]
+pub(crate) struct BufferPoolLease {
     shared: Rc<Shared>,
 }
 
@@ -88,9 +263,14 @@ pub struct BufferRef {
     buffer_id: u16,
 }
 
-#[repr(transparent)]
 struct Shared {
     inner: UnsafeCell<Inner>,
+    owner: Weak<()>,
+    bgid: u16,
+    /// Released: no new operations, and buffers are not handed back out.
+    closed: Cell<bool>,
+    /// Operations to cancel on release
+    ops: RefCell<Vec<Cancel>>,
 }
 
 struct Inner {
@@ -107,92 +287,14 @@ struct Inner {
     bufs: Vec<Slot>,
 }
 
-impl BufferPoolRoot {
-    pub(crate) fn new(
-        driver: &mut crate::Driver,
-        alloc: BufferAlloc,
-        num_of_bufs: u16,
-        buffer_size: usize,
-    ) -> io::Result<Self> {
-        let size: u32 = buffer_size.try_into().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Buffer size too large. Should be able to fit into u32.",
-            )
-        })?;
-        let num_of_bufs = num_of_bufs.checked_next_power_of_two().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Buffer pool size too large. Next power of two must fit into u16.",
-            )
-        })?;
-        let bufs = (0..num_of_bufs)
-            .map(|_| Some(alloc.allocate(size)))
-            .collect::<Vec<_>>();
-        let ctrl = match unsafe { BufControl::new(driver, &bufs, size) } {
-            Ok(ctrl) => ctrl,
-            Err(e) => {
-                for buf in bufs.into_iter().flatten() {
-                    // SAFETY: The control block was not created, so nothing
-                    // else refers to the buffers.
-                    unsafe { alloc.deallocate(buf, size) };
-                }
-                return Err(e);
-            }
-        };
-
-        Ok(Self {
-            shared: Shared {
-                inner: Inner {
-                    alloc,
-                    ctrl,
-                    size,
-                    bufs,
-                }
-                .into(),
-            }
-            .into(),
-        })
-    }
-
-    /// Release the buffer pool and deallocate all buffers.
-    ///
-    /// If the buffer pool root is dropped without calling this function,
-    /// everything will be leaked and there will be no chance to recover them
-    /// back, except those have been taken by [`BufferRef`], which will be
-    /// released when they're dropped.
-    ///
-    /// If the control block failed to release, this function will return an io
-    /// Error without deallocating buffers, and it's possible to retry.
-    ///
-    /// # Safety
-    ///
-    /// [`BufferPoolRoot`] must not be used after `release` is called and
-    /// returned successfully. Only thing that's safe to do afterwards is to
-    /// drop it.
-    pub(crate) unsafe fn release(&mut self, driver: &mut crate::Driver) -> io::Result<()> {
-        unsafe {
-            self.shared.with(|inner| {
-                inner.ctrl.release(driver)?;
-                for buf in mem::take(&mut inner.bufs).into_iter().flatten() {
-                    // Control is successfully released, now deallocate buffers
-                    inner.alloc.deallocate(buf, inner.size)
-                }
-                io::Result::Ok(())
-            })
-        }?;
-
-        Ok(())
-    }
-
-    pub(crate) fn get_pool(&self) -> BufferPool {
-        BufferPool {
-            shared: Rc::downgrade(&self.shared),
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut();
+        for buf in mem::take(&mut inner.bufs).into_iter().flatten() {
+            // SAFETY: The kernel no longer uses the buffers: the ring is
+            // unregistered or closed, and no operation leases them.
+            unsafe { inner.alloc.deallocate(buf, inner.size) };
         }
-    }
-
-    pub(crate) fn is_unique(&self) -> bool {
-        Rc::strong_count(&self.shared) == 1
     }
 }
 
@@ -242,6 +344,7 @@ impl Debug for Shared {
                 f.debug_struct("Shared")
                     .field("control", &inner.ctrl)
                     .field("size", &inner.size)
+                    .field("closed", &self.closed.get())
                     .field("buffers", &buffers)
                     .finish()
             })
@@ -252,35 +355,24 @@ impl Debug for Shared {
 impl BufferPool {
     /// Pop an available buffer from the pool with given capacity.
     ///
-    /// This operation is not supported on io-uring driver and will always
-    /// return [`Unsupported`].
+    /// This is not supported by a pool whose buffers are in an io-uring
+    /// buffer ring, and will always return [`Unsupported`] there.
     ///
     /// [`Unsupported`]: io::ErrorKind::Unsupported
     pub fn pop(&self) -> io::Result<BufferRef> {
-        let buffer_id = unsafe { self.with(|inner| inner.ctrl.pop()) }??;
+        let shared = self.open()?;
+        let buffer_id = unsafe { shared.with(|inner| inner.ctrl.pop()) }?;
 
-        Ok(self.take(buffer_id)?.expect("Buffer should be available"))
+        Ok(shared
+            .take_ref(buffer_id)
+            .expect("Buffer should be available"))
     }
 
     /// Take the indicated buffer from the pool.
     ///
     /// Returns `None` if the buffer is not reset back yet or does not exist.
     pub fn take(&self, buffer_id: u16) -> io::Result<Option<BufferRef>> {
-        let shared = self.shared()?;
-        let Some(ptr) = shared.take(buffer_id) else {
-            return Ok(None);
-        };
-        let cap = shared.len();
-
-        Ok(Some(BufferRef {
-            alloc: shared.alloc(),
-            len: 0,
-            cap,
-            full_cap: cap,
-            shared: Rc::downgrade(&shared),
-            ptr,
-            buffer_id,
-        }))
+        Ok(self.shared()?.take_ref(buffer_id))
     }
 
     /// Reset the `buffer_id` so that it's available for kernel to use, return
@@ -288,40 +380,77 @@ impl BufferPool {
     ///
     /// This is the same as `take(buffer_id)` and immediately drop it.
     pub fn reset(&self, buffer_id: u16) -> io::Result<bool> {
-        let shared = self.shared()?;
-        let Some(buf) = shared.take(buffer_id) else {
-            return Ok(false);
+        Ok(self.shared()?.reset_id(buffer_id))
+    }
+
+    /// Test if the buffers are in an io-uring buffer ring the kernel selects
+    /// from.
+    ///
+    /// This is false on a pool that fell back to user space because the
+    /// buffer ring could not be registered, or because the kernel does not
+    /// support recvmsg multishot (Linux 6.0).
+    #[cfg(io_uring)]
+    pub fn is_io_uring(&self) -> io::Result<bool> {
+        Ok(unsafe { self.shared()?.with(|inner| inner.ctrl.is_io_uring()) })
+    }
+
+    /// Keep the pool alive for an operation that uses it.
+    #[cfg(io_uring)]
+    pub(crate) fn lease(&self) -> io::Result<BufferPoolLease> {
+        Ok(BufferPoolLease {
+            shared: self.open()?,
+        })
+    }
+
+    /// Cancel the operation when the pool is released.
+    pub(crate) fn track(&self, op: Cancel) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
         };
-        shared.reset(buffer_id, buf);
-        Ok(true)
+        let mut ops = shared.ops.borrow_mut();
+        if ops.len() == ops.capacity() {
+            ops.retain(Cancel::is_alive);
+        }
+        ops.push(op);
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.shared, &other.shared)
     }
 
     fn shared(&self) -> io::Result<Rc<Shared>> {
         self.shared
             .upgrade()
-            .ok_or_else(|| io::Error::other("The driver has been dropped"))
+            .ok_or_else(|| io::Error::other("The buffer pool has been dropped"))
     }
 
-    /// # Safety
-    ///
-    /// `f` must not access `self` reentrantly
-    unsafe fn with<F, R>(&self, f: F) -> io::Result<R>
-    where
-        F: FnOnce(&mut Inner) -> R,
-    {
-        Ok(unsafe { self.shared()?.with(f) })
+    fn open(&self) -> io::Result<Rc<Shared>> {
+        let shared = self.shared()?;
+        if shared.closed.get() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The buffer pool has been released",
+            ));
+        }
+        Ok(shared)
+    }
+}
+
+#[cfg(io_uring)]
+impl BufferPoolLease {
+    /// Take the indicated buffer, see [`BufferPool::take`].
+    pub(crate) fn take(&self, buffer_id: u16) -> Option<BufferRef> {
+        self.shared.take_ref(buffer_id)
     }
 
-    /// Get the group id of this buffer pool.
-    #[cfg(io_uring)]
-    pub(crate) fn buffer_group(&self) -> io::Result<u16> {
-        unsafe { self.with(|i| i.ctrl.buffer_group()) }
+    /// Reset the indicated buffer, see [`BufferPool::reset`].
+    pub(crate) fn reset(&self, buffer_id: u16) -> bool {
+        self.shared.reset_id(buffer_id)
     }
 
-    /// Test if the buffer pool is an io_uring one.
-    #[cfg(fusion)]
-    pub fn is_io_uring(&self) -> io::Result<bool> {
-        unsafe { self.with(|inner| inner.ctrl.is_io_uring()) }
+    /// Get the group id of the buffer ring.
+    pub(crate) fn buffer_group(&self) -> u16 {
+        unsafe { self.shared.with(|inner| inner.ctrl.buffer_group()) }
     }
 }
 
@@ -337,30 +466,44 @@ impl Shared {
         f(unsafe { &mut *self.inner.get() })
     }
 
-    fn alloc(&self) -> BufferAlloc {
-        unsafe { self.with(|inner| inner.alloc) }
+    fn take_ref(self: &Rc<Self>, buffer_id: u16) -> Option<BufferRef> {
+        let (ptr, alloc, cap) = unsafe {
+            self.with(|inner| {
+                let ptr = inner.bufs.get_mut(buffer_id as usize)?.take()?;
+                Some((ptr, inner.alloc, inner.size))
+            })
+        }?;
+        Some(BufferRef {
+            alloc,
+            len: 0,
+            cap,
+            full_cap: cap,
+            shared: Rc::downgrade(self),
+            ptr,
+            buffer_id,
+        })
     }
 
-    fn take(&self, buffer_id: u16) -> Option<BufPtr> {
-        unsafe { self.with(|inner| inner.bufs.get_mut(buffer_id as usize)?.take()) }
+    fn reset_id(&self, buffer_id: u16) -> bool {
+        let ptr = unsafe { self.with(|inner| inner.bufs.get_mut(buffer_id as usize)?.take()) };
+        let Some(ptr) = ptr else {
+            return false;
+        };
+        self.reset(buffer_id, ptr);
+        true
     }
 
     fn reset(&self, buffer_id: u16, ptr: BufPtr) {
+        let closed = self.closed.get();
         unsafe {
             self.with(|inner| {
-                // This method might be called after `BufferPoolRoot::release`.
-                if let Some(slot) = inner.bufs.get_mut(buffer_id as usize) {
-                    *slot = Some(ptr);
+                inner.bufs[buffer_id as usize] = Some(ptr);
+                // A released pool keeps the buffer until it is dropped.
+                if !closed {
                     inner.ctrl.reset(buffer_id, ptr, inner.size);
-                } else {
-                    inner.alloc.deallocate(ptr, inner.size);
                 }
             })
         }
-    }
-
-    fn len(&self) -> u32 {
-        unsafe { self.with(|inner| inner.size) }
     }
 }
 

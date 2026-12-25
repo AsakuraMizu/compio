@@ -1,14 +1,13 @@
 use crate::sys::prelude::*;
 
 cfg_select! {
-    fusion => {
+    io_uring => {
         mod iour;
+        mod iour_fallback;
+        #[cfg(fusion)]
         mod poll;
         mod fallback;
-        mod_use![fusion];
-    }
-    io_uring => {
-        mod_use![iour];
+        mod_use![dispatch];
     }
     polling => {
         mod poll;
