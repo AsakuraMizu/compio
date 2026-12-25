@@ -27,6 +27,8 @@ pin_project_lite::pin_project! {
     pub struct SubmitMulti<T: OpCode> {
         driver: Rc<RefCell<Proactor>>,
         state: Option<State<T>>,
+        // Releasing this pool cancels the operation.
+        pool: Option<BufferPool>,
     }
 
     impl<T: OpCode> PinnedDrop for SubmitMulti<T> {
@@ -56,6 +58,7 @@ impl<T: OpCode> SubmitMulti<T> {
         SubmitMulti {
             driver,
             state: Some(State::Idle { op }),
+            pool: None,
         }
     }
 
@@ -93,6 +96,9 @@ impl<T: OpCode + 'static> Stream for SubmitMulti<T> {
                     match entry {
                         PushEntry::Pending(key) => {
                             Ext::with(|ext| ext.register_cancel(&key));
+                            if let Some(pool) = this.pool {
+                                this.driver.borrow_mut().cancel_on_release(pool, &key);
+                            }
 
                             *this.state = Some(State::submitted(key))
                         }
@@ -181,10 +187,11 @@ where
 
 impl<T: OpCode, B: HandleBufferRef + 'static> SubmitMultiManaged<T, B> {
     fn new(
-        stream: SubmitMulti<T>,
+        mut stream: SubmitMulti<T>,
         buffer_pool: BufferPool,
         param: <B as HandleBufferRef>::Param,
     ) -> Self {
+        stream.pool = Some(buffer_pool.clone());
         Self {
             inner: Some(stream),
             buffer_pool,

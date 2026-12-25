@@ -301,7 +301,7 @@ impl Socket {
     ) -> io::Result<Option<BufferRef>> {
         let fd = self.to_shared_fd();
         let (res, extra) = Runtime::with_current(|rt| {
-            let buffer_pool = rt.buffer_pool()?;
+            let buffer_pool = rt.current_buffer_pool()?;
             let op = RecvManaged::new(fd, &buffer_pool, len, flags)?;
             io::Result::Ok(rt.submit(op).with_extra())
         })?
@@ -320,7 +320,7 @@ impl Socket {
         let fd = self.to_shared_fd();
         let rt = Runtime::current();
         SubmitMultiStream::new(move || {
-            let buffer_pool = rt.buffer_pool()?;
+            let buffer_pool = rt.current_buffer_pool()?;
             let op = RecvMulti::new(fd.clone(), &buffer_pool, len, flags)?;
             Ok(rt.submit_multi(op).into_managed(buffer_pool))
         })
@@ -391,7 +391,7 @@ impl Socket {
     ) -> io::Result<Option<(BufferRef, Option<SockAddr>)>> {
         let fd = self.to_shared_fd();
         let (inner, extra) = Runtime::with_current(|rt| {
-            let buffer_pool = rt.buffer_pool()?;
+            let buffer_pool = rt.current_buffer_pool()?;
             let op = RecvFromManaged::new(fd, &buffer_pool, len, flags)?;
             io::Result::Ok(rt.submit(op).with_extra())
         })?
@@ -420,7 +420,7 @@ impl Socket {
         let fd = self.to_shared_fd();
         let rt = Runtime::current();
         SubmitMultiStream::new(move || {
-            let buffer_pool = rt.buffer_pool()?;
+            let buffer_pool = rt.current_buffer_pool()?;
             let op = RecvFromMulti::new(fd.clone(), &buffer_pool, flags)?;
             Ok(rt.submit_multi(op).into_managed(buffer_pool))
         })
@@ -459,7 +459,7 @@ impl Socket {
     ) -> io::Result<Option<(BufferRef, C, Option<SockAddr>, ReturnFlags)>> {
         let fd = self.to_shared_fd();
         let (inner, extra) = Runtime::with_current(|rt| {
-            let buffer_pool = rt.buffer_pool()?;
+            let buffer_pool = rt.current_buffer_pool()?;
             let op = RecvMsgManaged::new(fd, &buffer_pool, len, control, flags)?;
             io::Result::Ok(rt.submit(op).with_extra())
         })?
@@ -490,7 +490,7 @@ impl Socket {
         let fd = self.to_shared_fd();
         let rt = Runtime::current();
         SubmitMultiStream::new(move || {
-            let buffer_pool = rt.buffer_pool()?;
+            let buffer_pool = rt.current_buffer_pool()?;
             let op = RecvMsgMulti::new(fd.clone(), &buffer_pool, control_len, flags)?;
             io::Result::Ok(
                 rt.submit_multi(op)

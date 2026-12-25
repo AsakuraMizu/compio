@@ -1,10 +1,12 @@
 //! Future combinators.
 
+mod buffer_pool;
 mod cancel;
 mod personality;
 
+pub use buffer_pool::*;
 pub use cancel::*;
-use compio_driver::{Extra, Key, OpCode};
+use compio_driver::{BufferPool, Extra, Key, OpCode};
 use futures_util::Stream;
 pub use personality::*;
 
@@ -17,6 +19,7 @@ scoped_tls::scoped_thread_local!(static CURRENT_EXT: Ext);
 pub(crate) struct Ext {
     personality: Option<u16>,
     cancel: Option<CancelToken>,
+    buffer_pool: Option<BufferPool>,
 }
 
 impl Ext {
@@ -57,8 +60,19 @@ impl Ext {
         }
     }
 
+    pub fn with_buffer_pool(&self, pool: &BufferPool) -> Self {
+        Self {
+            buffer_pool: Some(pool.clone()),
+            ..self.clone()
+        }
+    }
+
     pub fn cancel(&self) -> Option<&CancelToken> {
         self.cancel.as_ref()
+    }
+
+    pub fn buffer_pool(&self) -> Option<&BufferPool> {
+        self.buffer_pool.as_ref()
     }
 
     pub fn register_cancel<T: OpCode>(&self, key: &Key<T>) {
@@ -118,6 +132,20 @@ pub trait FutureExt {
     {
         WithCancel::new(self, token)
     }
+
+    /// Sets the buffer pool for the managed operations in this future.
+    ///
+    /// The pool must belong to the runtime, see
+    /// [`Runtime::current_buffer_pool`]. If multiple pools are set, the
+    /// innermost one takes precedence.
+    ///
+    /// [`Runtime::current_buffer_pool`]: crate::Runtime::current_buffer_pool
+    fn with_buffer_pool(self, pool: BufferPool) -> WithBufferPool<Self>
+    where
+        Self: Sized,
+    {
+        WithBufferPool::new(self, pool)
+    }
 }
 
 impl<F: Future + ?Sized> FutureExt for F {}
@@ -163,6 +191,16 @@ pub trait StreamExt {
         Self: Sized,
     {
         WithCancel::new(self, token)
+    }
+
+    /// Sets the buffer pool for the managed operations in this stream.
+    ///
+    /// See [`FutureExt::with_buffer_pool`].
+    fn with_buffer_pool(self, pool: BufferPool) -> WithBufferPool<Self>
+    where
+        Self: Sized,
+    {
+        WithBufferPool::new(self, pool)
     }
 }
 

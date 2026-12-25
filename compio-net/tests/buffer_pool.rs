@@ -5,6 +5,7 @@ use compio_io::{
     ancillary::{AncillaryBuf, AsyncReadAncillaryManaged, ReturnFlags},
 };
 use compio_net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream};
+use compio_runtime::{BufferPoolBuilder, StreamExt as _};
 use futures_util::{StreamExt, TryStreamExt};
 
 #[compio_macros::test]
@@ -247,6 +248,52 @@ async fn test_udp_recv_msg_multi_truncated_datagram() {
     let result = connected.recv_msg_multi(64).next().await.unwrap().unwrap();
     assert_eq!(result.addr().and_then(|a| a.as_socket()), Some(server_addr));
     assert!(result.flags().contains(ReturnFlags::TRUNC));
+}
+
+#[compio_macros::test]
+async fn test_udp_recv_multi_selected_pool() {
+    let rt = compio_runtime::Runtime::current();
+    let pool = rt
+        .create_buffer_pool(BufferPoolBuilder::new().count(2).buffer_len(16))
+        .unwrap();
+    let listener = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    let connected = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = connected.local_addr().unwrap();
+
+    compio_runtime::spawn(async move {
+        listener.send_to(vec![1; 64], addr).await.unwrap();
+    })
+    .detach();
+
+    // The datagram is truncated to the selected pool's buffers.
+    let buffer = connected
+        .recv_multi(0)
+        .with_buffer_pool(pool.clone())
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&*buffer, &[1; 16]);
+    drop(buffer);
+    rt.release_buffer_pool(&pool).unwrap();
+}
+
+#[compio_macros::test]
+async fn test_udp_recv_multi_released_pool() {
+    let rt = compio_runtime::Runtime::current();
+    let pool = rt.create_buffer_pool(&BufferPoolBuilder::new()).unwrap();
+    let socket = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    let mut stream = std::pin::pin!(socket.recv_multi(0).with_buffer_pool(pool.clone()));
+    assert!(futures_util::poll!(stream.next()).is_pending());
+
+    rt.release_buffer_pool(&pool).unwrap();
+    assert!(matches!(stream.next().await, Some(Err(_))));
+    assert_eq!(
+        rt.release_buffer_pool(&rt.buffer_pool().unwrap())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
 }
 
 #[compio_macros::test]
