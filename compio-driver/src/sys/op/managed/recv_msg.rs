@@ -135,8 +135,12 @@ impl IoBufMut for Region {
 }
 
 /// The payload and ancillary data regions of a pool buffer, for a message with
-/// `clen` bytes of ancillary data. They stay valid until the buffer is dropped.
-pub(crate) fn regions(buffer: &mut BufferRef, clen: usize) -> io::Result<(Region, Region)> {
+/// `clen` bytes of ancillary data, and where its source address goes, with room
+/// for `NAME_LEN` bytes. They stay valid until the buffer is dropped.
+pub(crate) fn regions(
+    buffer: &mut BufferRef,
+    clen: usize,
+) -> io::Result<(Region, Region, *mut u8)> {
     // SAFETY: Only pointers into the buffer are kept.
     let bytes = unsafe { buffer.as_uninit() };
     let offset = RecvMsgMultiResult::buffer_len(clen, 0);
@@ -147,7 +151,7 @@ pub(crate) fn regions(buffer: &mut BufferRef, clen: usize) -> io::Result<(Region
         ));
     };
     let base = NonNull::new(bytes.as_mut_ptr()).expect("buffer pointer is not null");
-    // SAFETY: Both regions are within the buffer.
+    // SAFETY: All regions are within the buffer, and derive from one borrow.
     unsafe {
         Ok((
             Region {
@@ -160,17 +164,25 @@ pub(crate) fn regions(buffer: &mut BufferRef, clen: usize) -> io::Result<(Region
                 cap: clen,
                 len: 0,
             },
+            base.add(HEADER_LEN).as_ptr().cast(),
         ))
     }
 }
 
-/// Write the header and source address of a message received into the
-/// [`regions`] of `buffer`, and wrap it.
+/// Where the source address of a message goes in a pool buffer, with room for
+/// `NAME_LEN` bytes.
+pub(crate) fn name_ptr(buffer: &mut BufferRef) -> *mut u8 {
+    // SAFETY: Only the pointer is kept; `regions` checked the buffer is large
+    // enough.
+    unsafe { buffer.as_uninit().as_mut_ptr().cast::<u8>().add(HEADER_LEN) }
+}
+
+/// Write the source address of a message received into the [`regions`] of
+/// `buffer`, its header, and wrap it.
 ///
 /// # Safety
 ///
-/// The regions of `buffer` must hold `controllen` bytes of ancillary data and
-/// `payloadlen` bytes of payload.
+/// See [`finish_raw`].
 pub(crate) unsafe fn finish(
     mut buffer: BufferRef,
     clen: usize,
@@ -180,19 +192,47 @@ pub(crate) unsafe fn finish(
     flags: ReturnFlags,
 ) -> RecvMsgMultiResult {
     let namelen = addr.map_or(0, |addr| (addr.len() as usize).min(NAME_LEN));
+    if let Some(addr) = addr {
+        // SAFETY: The name region holds `NAME_LEN` bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(addr.as_ptr().cast::<u8>(), name_ptr(&mut buffer), namelen)
+        };
+    }
+    unsafe { finish_raw(buffer, clen, namelen, controllen, payloadlen, flags) }
+}
+
+/// Write the header of a message received into the [`regions`] of `buffer`,
+/// with its source address at [`name_ptr`], and wrap it.
+///
+/// # Safety
+///
+/// The regions of `buffer` must hold `namelen` bytes of address, `controllen`
+/// bytes of ancillary data and `payloadlen` bytes of payload.
+pub(crate) unsafe fn finish_raw(
+    mut buffer: BufferRef,
+    clen: usize,
+    namelen: usize,
+    controllen: usize,
+    payloadlen: usize,
+    flags: ReturnFlags,
+) -> RecvMsgMultiResult {
+    // `MSG_TRUNC` as an input flag reports the full datagram length.
+    // SAFETY: Only the length is read.
+    let capacity = unsafe { buffer.as_uninit() }.len();
+    let payloadlen = payloadlen.min(capacity.saturating_sub(RecvMsgMultiResult::buffer_len(clen, 0)));
     let header = Header {
-        namelen: namelen as u32,
+        namelen: namelen.min(NAME_LEN) as u32,
         controllen: controllen.min(clen) as u32,
         payloadlen: payloadlen as u32,
         flags: flags.bits(),
     };
-    // SAFETY: The buffer holds at least the header and name, see `regions`.
+    // SAFETY: The buffer holds at least the header, see `regions`.
     unsafe {
-        let base = buffer.as_uninit().as_mut_ptr().cast::<u8>();
-        base.cast::<Header>().write_unaligned(header);
-        if let Some(addr) = addr {
-            ptr::copy_nonoverlapping(addr.as_ptr().cast::<u8>(), base.add(HEADER_LEN), namelen);
-        }
+        buffer
+            .as_uninit()
+            .as_mut_ptr()
+            .cast::<Header>()
+            .write_unaligned(header);
         buffer.set_len(RecvMsgMultiResult::buffer_len(clen, payloadlen));
         RecvMsgMultiResult::new(buffer, clen)
     }

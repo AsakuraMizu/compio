@@ -1026,6 +1026,16 @@ pub trait ErrorExt: seal::Seal {
             .and_then(io::Error::raw_os_error)
             .is_some_and(|e| e == CANCEL_ERROR)
     }
+
+    /// Whether the error means a buffer pool has no available buffer.
+    ///
+    /// On io-uring every `ENOBUFS` completion reports this, since the kernel
+    /// uses it for an empty buffer ring.
+    fn is_buffer_exhausted(&self) -> bool {
+        self.as_io_error()
+            .and_then(io::Error::get_ref)
+            .is_some_and(|e| e.is::<buffer_pool::Exhausted>())
+    }
 }
 
 impl ErrorExt for io::Error {

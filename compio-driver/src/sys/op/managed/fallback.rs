@@ -210,7 +210,7 @@ impl<S: AsFd> RecvMsgMulti<S> {
     /// Create [`RecvMsgMulti`].
     pub fn new(fd: S, pool: &BufferPool, control_len: usize, flags: RecvFlags) -> io::Result<Self> {
         let mut buffer = pool.pop()?;
-        let (payload, control) = regions(&mut buffer, control_len)?;
+        let (payload, control, _) = regions(&mut buffer, control_len)?;
         Ok(Self {
             op: RecvMsg::new(fd, [payload], control, flags),
             len: 0,

@@ -130,6 +130,10 @@ where
         let ext = Ext::with(|ext| ext.with_cancel(this.cancel));
         ext.scope(|| this.future.poll_next(cx))
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.future.size_hint()
+    }
 }
 
 impl<F: ?Sized> Stream for WithCancelFailFast<F>

@@ -16,12 +16,9 @@ impl BufControl {
     }
 
     pub fn pop(&mut self) -> io::Result<u16> {
-        self.queue.pop_front().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                "buffer ring has no available buffer",
-            )
-        })
+        self.queue
+            .pop_front()
+            .ok_or_else(crate::buffer_pool::Exhausted::error)
     }
 
     pub fn reset(&mut self, buffer_id: u16) {

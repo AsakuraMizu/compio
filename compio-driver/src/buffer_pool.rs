@@ -6,6 +6,7 @@ use std::{
     ops::{Deref, DerefMut},
     rc::{Rc, Weak},
     slice,
+    task::{Context, Poll, Waker},
 };
 
 use compio_buf::{IoBuf, IoBufMut, SetLen};
@@ -146,6 +147,8 @@ impl BufferPools {
             bgid,
             closed: Cell::new(false),
             ops: RefCell::default(),
+            returned: Cell::new(0),
+            waiters: RefCell::default(),
         });
         let pool = BufferPool {
             shared: Rc::downgrade(&shared),
@@ -208,6 +211,7 @@ impl BufferPools {
             return Err(e);
         }
         owned.closed.set(true);
+        owned.wake();
         Ok(mem::take(&mut *owned.ops.borrow_mut()))
     }
 
@@ -221,6 +225,25 @@ impl BufferPools {
         self.default
             .as_ref()
             .is_some_and(|default| default.ptr_eq(pool))
+    }
+}
+
+/// The error of an operation that found no available buffer in its pool, see
+/// [`crate::ErrorExt::is_buffer_exhausted`].
+#[derive(Debug)]
+pub(crate) struct Exhausted;
+
+impl std::fmt::Display for Exhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("buffer pool has no available buffer")
+    }
+}
+
+impl std::error::Error for Exhausted {}
+
+impl Exhausted {
+    pub(crate) fn error() -> io::Error {
+        io::Error::new(io::ErrorKind::ResourceBusy, Self)
     }
 }
 
@@ -278,6 +301,10 @@ struct Shared {
     closed: Cell<bool>,
     /// Operations to cancel on release
     ops: RefCell<Vec<Cancel>>,
+    /// Number of buffers returned, see [`BufferPool::returned`]
+    returned: Cell<u64>,
+    /// Tasks waiting for a buffer to be returned
+    waiters: RefCell<Vec<Waker>>,
 }
 
 struct Inner {
@@ -401,6 +428,38 @@ impl BufferPool {
         Ok(unsafe { self.shared()?.with(|inner| inner.ctrl.is_io_uring()) })
     }
 
+    /// A counter of buffers returned to the pool, for [`Self::poll_returned`].
+    pub fn returned(&self) -> u64 {
+        self.shared
+            .upgrade()
+            .map_or(0, |shared| shared.returned.get())
+    }
+
+    /// Wait until a buffer is returned after [`Self::returned`] gave `since`,
+    /// or the pool is released.
+    ///
+    /// A task that keeps the buffers it holds while waiting may wait forever.
+    pub fn poll_returned(&self, since: u64, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(shared) = self.shared.upgrade() else {
+            return Poll::Ready(());
+        };
+        if shared.closed.get() || shared.returned.get() != since {
+            return Poll::Ready(());
+        }
+        let mut waiters = shared.waiters.borrow_mut();
+        if !waiters.iter().any(|w| w.will_wake(cx.waker())) {
+            waiters.push(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+
+    /// Test if the pool has been released, or dropped with its proactor.
+    pub fn is_released(&self) -> bool {
+        self.shared
+            .upgrade()
+            .is_none_or(|shared| shared.closed.get())
+    }
+
     /// Keep the pool alive for an operation that uses it.
     #[cfg(io_uring)]
     pub(crate) fn lease(&self) -> io::Result<BufferPoolLease> {
@@ -426,21 +485,23 @@ impl BufferPool {
     }
 
     fn shared(&self) -> io::Result<Rc<Shared>> {
-        self.shared
-            .upgrade()
-            .ok_or_else(|| io::Error::other("The buffer pool has been dropped"))
+        self.shared.upgrade().ok_or_else(released)
     }
 
     fn open(&self) -> io::Result<Rc<Shared>> {
         let shared = self.shared()?;
         if shared.closed.get() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "The buffer pool has been released",
-            ));
+            return Err(released());
         }
         Ok(shared)
     }
+}
+
+fn released() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "The buffer pool has been released",
+    )
 }
 
 #[cfg(io_uring)]
@@ -510,6 +571,19 @@ impl Shared {
                     inner.ctrl.reset(buffer_id, ptr, inner.size);
                 }
             })
+        }
+        if !closed {
+            self.returned.set(self.returned.get().wrapping_add(1));
+            self.wake();
+        }
+    }
+
+    /// Wake every waiter. Each re-checks what it waits for, so waking all of
+    /// them keeps a waiter that leaves the buffer unused from stalling others.
+    fn wake(&self) {
+        let waiters = mem::take(&mut *self.waiters.borrow_mut());
+        for waker in waiters {
+            waker.wake();
         }
     }
 }

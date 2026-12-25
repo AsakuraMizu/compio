@@ -45,4 +45,8 @@ impl<F: Stream + ?Sized> Stream for WithPersonality<F> {
         let ext = Ext::with(|ext| ext.with_personality(*this.personality));
         ext.scope(|| this.future.poll_next(cx))
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.future.size_hint()
+    }
 }

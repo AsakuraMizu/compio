@@ -1,6 +1,11 @@
 use crate::sys::prelude::*;
 
+#[cfg(unix)]
+mod batch;
 mod recv_msg;
+
+#[cfg(unix)]
+pub use batch::recv_msg_batch;
 
 cfg_select! {
     io_uring => {

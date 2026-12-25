@@ -49,4 +49,8 @@ impl<F: Stream + ?Sized> Stream for WithBufferPool<F> {
         let ext = Ext::with(|ext| ext.with_buffer_pool(this.pool));
         ext.scope(|| this.future.poll_next(cx))
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.future.size_hint()
+    }
 }

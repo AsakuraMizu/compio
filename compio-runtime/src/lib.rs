@@ -443,7 +443,7 @@ impl Runtime {
             Some(pool) if self.driver.borrow().owns_buffer_pool(&pool) => Ok(pool),
             Some(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "The selected buffer pool is dropped or belongs to another runtime.",
+                "The selected buffer pool is released or belongs to another runtime.",
             )),
             None => self.buffer_pool(),
         }
