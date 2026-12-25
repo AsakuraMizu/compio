@@ -15,8 +15,8 @@ use compio_driver::{
 use futures_util::{Stream, StreamExt, stream::FusedStream};
 
 use crate::{
-    CancelToken, ContextExt,
-    future::{poll_task_with_extra, submit_raw},
+    CancelToken,
+    future::{Ext, poll_task_with_extra, submit_raw},
 };
 
 pin_project_lite::pin_project! {
@@ -88,13 +88,11 @@ impl<T: OpCode + 'static> Stream for SubmitMulti<T> {
         loop {
             match this.state.take().expect("State error, this is a bug") {
                 State::Idle { op } => {
-                    let extra = cx.as_extra(|| this.driver.borrow().default_extra());
+                    let extra = Ext::with(|ext| ext.extra(|| this.driver.borrow().default_extra()));
                     let entry = submit_raw(&mut this.driver.borrow_mut(), op, extra);
                     match entry {
                         PushEntry::Pending(key) => {
-                            if let Some(cancel) = cx.get_cancel() {
-                                cancel.register(&key);
-                            }
+                            Ext::with(|ext| ext.register_cancel(&key));
 
                             *this.state = Some(State::submitted(key))
                         }
@@ -115,7 +113,7 @@ impl<T: OpCode + 'static> Stream for SubmitMulti<T> {
                         return Poll::Ready(Some(res));
                     }
 
-                    match poll_task_with_extra(&mut driver, cx.get_waker(), key) {
+                    match poll_task_with_extra(&mut driver, cx.waker(), key) {
                         PushEntry::Pending(key) => {
                             *this.state = Some(State::submitted(key));
 
@@ -387,7 +385,7 @@ where
                     Some(Err(e)) => break Poll::Ready(Some(Err(e))),
                     None => self.op = None,
                 },
-                None if cx.get_cancel().is_some_and(CancelToken::is_cancelled) => {
+                None if Ext::with(|ext| ext.cancel().is_some_and(CancelToken::is_cancelled)) => {
                     break Poll::Ready(None);
                 }
                 None => match self.factory.create() {

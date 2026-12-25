@@ -25,7 +25,6 @@ mod affinity;
 mod attacher;
 mod cancel;
 mod future;
-mod waker;
 
 pub mod fd;
 
@@ -182,8 +181,11 @@ impl Runtime {
 
     /// Set this runtime as current runtime, and perform a function in the
     /// current scope.
+    ///
+    /// Data set by [`FutureExt`] and [`StreamExt`] combinators outside are not
+    /// visible inside.
     pub fn enter<T, F: FnOnce() -> T>(&self, f: F) -> T {
-        CURRENT_RUNTIME.set(self, f)
+        CURRENT_RUNTIME.set(self, || Ext::isolate(f))
     }
 
     /// Low level API to control the runtime.
@@ -192,7 +194,7 @@ impl Runtime {
     ///
     /// The return value indicates whether there are still tasks in the queue.
     pub fn run(&self) -> bool {
-        self.scheduler.executor.tick()
+        Ext::isolate(|| self.scheduler.executor.tick())
     }
 
     /// Low level API to control the runtime.
