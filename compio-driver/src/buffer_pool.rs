@@ -20,7 +20,6 @@ pub(super) enum BufferPoolState {
         allocator: BufferAlloc,
         num_of_bufs: u16,
         buffer_len: usize,
-        flags: u16,
     },
     Init(BufferPoolRoot),
 }
@@ -33,14 +32,12 @@ impl BufferPoolState {
                     allocator,
                     num_of_bufs,
                     buffer_len,
-                    flags,
                 } => {
                     *self = Self::Init(BufferPoolRoot::new(
                         driver,
                         *allocator,
                         *num_of_bufs,
                         *buffer_len,
-                        *flags,
                     )?);
                 }
                 Self::Init(root) => return Ok(root.get_pool()),
@@ -116,7 +113,6 @@ impl BufferPoolRoot {
         alloc: BufferAlloc,
         num_of_bufs: u16,
         buffer_size: usize,
-        flags: u16,
     ) -> io::Result<Self> {
         let size: u32 = buffer_size.try_into().map_err(|_| {
             io::Error::new(
@@ -133,7 +129,7 @@ impl BufferPoolRoot {
         let bufs = (0..num_of_bufs)
             .map(|_| Some(alloc.allocate(size)))
             .collect::<Vec<_>>();
-        let ctrl = match unsafe { BufControl::new(driver, &bufs, size, flags) } {
+        let ctrl = match unsafe { BufControl::new(driver, &bufs, size) } {
             Ok(ctrl) => ctrl,
             Err(e) => {
                 for buf in bufs.into_iter().flatten() {

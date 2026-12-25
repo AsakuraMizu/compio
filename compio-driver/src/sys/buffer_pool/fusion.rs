@@ -20,10 +20,9 @@ impl BufControl {
         driver: &mut crate::Driver,
         bufs: &[Slot],
         bufs_len: u32,
-        flags: u16,
     ) -> io::Result<Self> {
         let inner = if driver.as_iour().is_some() {
-            let ctrl = unsafe { iour::BufControl::new(driver, bufs, bufs_len, flags) }?;
+            let ctrl = unsafe { iour::BufControl::new(driver, bufs, bufs_len) }?;
             Inner::IoUring(ctrl)
         } else {
             Inner::Fallback(fallback::BufControl::new(bufs))

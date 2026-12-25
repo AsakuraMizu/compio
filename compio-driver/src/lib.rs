@@ -139,7 +139,6 @@ impl Proactor {
                 allocator: builder.buffer_pool_allocator,
                 num_of_bufs: builder.buffer_pool_size,
                 buffer_len: builder.buffer_pool_buffer_len,
-                flags: builder.buffer_pool_flag,
             },
             fixed_pool: match &builder.fixed_pool {
                 Some(pool) => FixedPoolState::Uninit(pool.clone()),
@@ -621,7 +620,6 @@ pub struct ProactorBuilder {
     drop_timeout: Duration,
     op_flags: OpCodeFlag,
     buffer_pool_size: u16,
-    buffer_pool_flag: u16,
     buffer_pool_buffer_len: usize,
     buffer_pool_allocator: BufferAlloc,
     fixed_pool: Option<FixedPoolBuilder>,
@@ -662,7 +660,6 @@ impl ProactorBuilder {
             drop_timeout: Duration::from_secs(5),
             op_flags: OpCodeFlag::empty(),
             buffer_pool_size: 8,
-            buffer_pool_flag: 0,
             buffer_pool_buffer_len: 8192,
             buffer_pool_allocator: BufferAlloc::new::<BoxAllocator>(),
             fixed_pool: None,
@@ -934,19 +931,6 @@ impl ProactorBuilder {
     /// Default to be `8`.
     pub fn buffer_pool_size(&mut self, size: NonZero<u16>) -> &mut Self {
         self.buffer_pool_size = size.get();
-        self
-    }
-
-    /// Flag to be used to initialize buffer pool.
-    ///
-    /// This is only supported on io-uring driver. `IOU_PBUF_RING_INC` is
-    /// refused when the pool is created: the pool gives a buffer back to the
-    /// ring once its completion is dropped, while on an incrementally consumed
-    /// ring the kernel may still be writing into it.
-    ///
-    /// Default to be `0`.
-    pub fn buffer_pool_flag(&mut self, flag: u16) -> &mut Self {
-        self.buffer_pool_flag = flag;
         self
     }
 
