@@ -8,6 +8,7 @@ use std::{
     pin::pin,
     sync::{Arc, atomic::Ordering},
     task::{Poll, Waker},
+    time::Duration,
 };
 
 use compio_buf::bytes::Bytes;
@@ -27,10 +28,13 @@ use rustc_hash::FxHashMap as HashMap;
 use crate::{
     Connecting, ConnectionEvent, Incoming, RecvMeta, Socket,
     sync::{atomic::AtomicUsize, event::Event, mutex_blocking::Mutex, shared::Shared},
+    work_limiter::WorkLimiter,
 };
 
 // Beyond this, responses are dropped like lost packets, as quinn does.
 const MAX_RESPONSES: usize = 64;
+// Same as quinn.
+const RECV_TIME_BOUND: Duration = Duration::from_micros(50);
 
 #[derive(Debug)]
 struct EndpointState {
@@ -346,6 +350,7 @@ impl EndpointInner {
         let mut recv = pin!(self.socket.recv_multi(pool.clone()));
         let mut events = self.events.1.stream();
         let mut responding = Vec::<LocalBoxFuture<'_, ()>>::new();
+        let mut limiter = WorkLimiter::new(RECV_TIME_BOUND);
 
         poll_fn(|cx| {
             // Events first, so datagrams see up-to-date connection state.
@@ -362,7 +367,8 @@ impl EndpointInner {
             };
             let mut keep_going = handled == IO_LOOP_BOUND;
 
-            // Drain fully, or the socket may overflow while others run.
+            // Bounded like quinn, checked once a received batch is handled.
+            limiter.start_cycle();
             while !closing_now && let Poll::Ready(msg) = recv.as_mut().poll_next(cx) {
                 match msg {
                     Some(Ok(msg)) => {
@@ -372,10 +378,17 @@ impl EndpointInner {
                     }
                     Some(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset => {}
                     Some(Err(e)) => return Poll::Ready(Err(e)),
-                    // The stream ends on an empty read; keep receiving.
+                    // Ends only on a cancelled token, which the endpoint never
+                    // sets; receive again rather than stop the endpoint.
                     None => recv.set(self.socket.recv_multi(pool.clone())),
                 }
+                limiter.record_work(1);
+                if recv.size_hint().0 == 0 && !limiter.allow_work() {
+                    keep_going = true;
+                    break;
+                }
             }
+            limiter.finish_cycle();
 
             {
                 let mut state = self.state.lock();
